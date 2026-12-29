@@ -226,48 +226,49 @@ def _haversine_miles(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-@tool
-async def get_airnow_observation(
-    location: str,
-    date: Optional[str] = None,
-    pollutant: Optional[str] = None,
-    distance_miles: int = 15,
-    is_fallback: bool = False,
-) -> Dict[str, Any]:
-    """Retrieve current or recent unverified ground sensor observations from EPA AirNow.
+_REGION_BBOX_SPAN_DEG = 0.35
+_MAX_BBOX_HALF_SPAN_DEG = 6.0
 
-    Use this tool ONLY for current air quality, today, yesterday, or dates within
-    the last 90 days where EPA AQS certification lag prevents data availability.
-    For dates older than 90 days, verified EPA AQS data is available — query EPA AQS
-    tools first, and only call this with is_fallback=True if EPA AQS returns no_data.
 
-    Parameters
-    ----------
-    location : str
-        City, state, or address (e.g., 'Newark, NJ', 'Los Angeles, CA') to geocode.
-    date : Optional[str]
-        Target date in YYYY-MM-DD format. If omitted or 'today', queries current observations.
-    pollutant : Optional[str]
-        Specific pollutant to retrieve: 'O3'/'Ozone', 'PM2.5'/'PM25', 'NO2', 'CO', 'SO2'.
-        If specified, only observations for this pollutant will be retrieved and returned.
-    distance_miles : int
-        Search radius in miles around the geocoded coordinates (default: 15).
-    is_fallback : bool
-        Set to True if calling as a fallback after an EPA AQS query returned no_data.
+def _resolve_airnow_bbox(
+    geo: dict[str, Any], distance_miles: int, min_delta: float = 0.08,
+) -> tuple[str, float | None]:
+    """Return ``(bbox_csv, max_distance_miles)`` for an AirNow query.
+
+    When geocoding provides a regional bounding box larger than a city/town
+    (e.g. a state such as NJ), use that box directly and return ``None`` for
+    ``max_distance_miles`` so stations across the whole region are kept.
     """
-    geo_service = get_geocoding_service()
-    geo = await geo_service.ageocode(location)
-    if not geo:
-        return {"Header": [{"status": "error", "message": f"Could not geocode location: '{location}'"}], "Body": []}
-
     lat, lon = geo["latitude"], geo["longitude"]
-    radius = min(max(5, distance_miles), 25)
-    lat_delta = max(0.08, radius / 69.0)
-    lon_delta = max(0.08, radius / max(1.0, (69.0 * math.cos(math.radians(lat)))))
+    raw_bbox = geo.get("bbox")
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        try:
+            south, north, west, east = (float(c) for c in raw_bbox)
+            valid_lat = -90.0 <= south < north <= 90.0
+            valid_lon = -180.0 <= west < east <= 180.0
+            if valid_lat and valid_lon and (
+                (north - south) > _REGION_BBOX_SPAN_DEG or (east - west) > _REGION_BBOX_SPAN_DEG
+            ):
+                south = max(south, lat - _MAX_BBOX_HALF_SPAN_DEG)
+                north = min(north, lat + _MAX_BBOX_HALF_SPAN_DEG)
+                west = max(west, lon - _MAX_BBOX_HALF_SPAN_DEG)
+                east = min(east, lon + _MAX_BBOX_HALF_SPAN_DEG)
+                return f"{round(west, 4)},{round(south, 4)},{round(east, 4)},{round(north, 4)}", None
+        except (TypeError, ValueError):
+            pass
+
+    radius = max(5, distance_miles)
+    lat_delta = max(min_delta, radius / 69.0)
+    lon_delta = max(min_delta, radius / max(1.0, 69.0 * math.cos(math.radians(lat))))
     min_lat, max_lat = round(lat - lat_delta, 4), round(lat + lat_delta, 4)
     min_lon, max_lon = round(lon - lon_delta, 4), round(lon + lon_delta, 4)
-    bbox = f"{min_lon},{min_lat},{max_lon},{max_lat}"
+    return f"{min_lon},{min_lat},{max_lon},{max_lat}", float(radius)
 
+
+def _resolve_airnow_time_window(
+    date: Optional[str], tool_name: str, is_fallback: bool,
+) -> tuple[str, str, float] | Dict[str, Any]:
+    """Return ``(start_str, end_str, cache_ttl)`` or an EPA AQS routing response."""
     now_utc = datetime.now(timezone.utc)
     if date and date.strip().lower() not in {"today", "current", "now"}:
         try:
@@ -281,44 +282,26 @@ async def get_airnow_observation(
                             f"Requested date '{date.strip()}' is {days_ago} days ago (>90 days). "
                             "Verified, certified EPA AQS data is available. "
                             "You must query EPA AQS tools (find_closest_monitor, then get_daily_summary) first. "
-                            "Only call get_airnow_observation(..., is_fallback=True) if EPA AQS returns no_data."
+                            f"Only call {tool_name}(..., is_fallback=True) if EPA AQS returns no_data."
                         ),
                     }],
                     "Body": [],
                 }
-            start_str = target_dt.strftime("%Y-%m-%dT00")
-            end_str = target_dt.strftime("%Y-%m-%dT23")
-            ttl = CACHE_TTL_HISTORICAL
+            return target_dt.strftime("%Y-%m-%dT00"), target_dt.strftime("%Y-%m-%dT23"), CACHE_TTL_HISTORICAL
         except ValueError:
-            start_str = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H")
-            end_str = now_utc.strftime("%Y-%m-%dT%H")
-            ttl = CACHE_TTL_CURRENT
-    else:
-        start_str = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H")
-        end_str = now_utc.strftime("%Y-%m-%dT%H")
-        ttl = CACHE_TTL_CURRENT
+            pass
+    return (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H"), now_utc.strftime("%Y-%m-%dT%H"), CACHE_TTL_CURRENT
 
-    targets = _parse_target_pollutants(pollutant)
-    params_str = ",".join(sorted(targets)) if targets else "O3,PM25,NO2"
 
-    query_params = {
-        "startDate": start_str,
-        "endDate": end_str,
-        "parameters": params_str,
-        "BBOX": bbox,
-        "dataType": "B",
-        "verbose": 1,
-    }
-
-    data = await _fetch_airnow("data/", query_params, ttl=ttl)
-    if isinstance(data, dict) and "error" in data:
-        return {"Header": [{"status": "upstream_error", "message": data["error"]}], "Body": []}
-    if not isinstance(data, list) or not data:
-        return {
-            "Header": [{"status": "no_data", "location": location, "latitude": lat, "longitude": lon, "rows": 0}],
-            "Body": [],
-        }
-
+def _aggregate_airnow_rows(
+    data: list[dict[str, Any]],
+    lat: float,
+    lon: float,
+    max_distance_miles: float | None,
+    targets: set[str],
+    default_site_name: str,
+) -> list[dict[str, Any]]:
+    """Group AirNow observations by station and parameter without dropping valid stations."""
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
     for r in data:
         site_lat = r.get("Latitude", lat)
@@ -328,7 +311,7 @@ async def get_airnow_observation(
         except (TypeError, ValueError):
             dist = 0.0
 
-        if dist > radius:
+        if max_distance_miles is not None and dist > max_distance_miles:
             continue
 
         param = r.get("Parameter") or r.get("ParameterName") or "AQI"
@@ -336,7 +319,7 @@ async def get_airnow_observation(
         if targets and norm_p not in targets:
             continue
         site_code = _format_aqs_id(r.get("FullAQSCode") or r.get("IntlAQSCode"))
-        site_name = r.get("SiteName") or r.get("ReportingArea") or r.get("AgencyName") or location
+        site_name = r.get("SiteName") or r.get("ReportingArea") or r.get("AgencyName") or default_site_name
         unit = r.get("Unit") or "PPB"
         key = (site_code, param)
 
@@ -366,24 +349,8 @@ async def get_airnow_observation(
             if aqi_val is not None:
                 grouped[key]["aqis"].append(aqi_val)
 
-    distinct_sites = sorted(
-        {g["site_id"]: g["distance_miles"] for g in grouped.values()}.items(),
-        key=lambda item: item[1],
-    )
-
-    allowed_site_ids: set[str] = set()
-    if distinct_sites:
-        min_dist = distinct_sites[0][1]
-        for s_id, d in distinct_sites:
-            if d <= min_dist + 4.0:
-                allowed_site_ids.add(s_id)
-            elif len(allowed_site_ids) < 3 and d <= radius and (min_dist > 6.0 or d - min_dist <= 5.0):
-                allowed_site_ids.add(s_id)
-
     body: list[dict[str, Any]] = []
     for g in grouped.values():
-        if g["site_id"] not in allowed_site_ids:
-            continue
         vals = g["values"]
         aqis = g["aqis"]
         mean_v = round(sum(vals) / len(vals), 2) if vals else None
@@ -399,6 +366,73 @@ async def get_airnow_observation(
         body.append(entry)
 
     body.sort(key=lambda x: x.get("distance_miles", 0.0))
+    return body
+
+
+@tool
+async def get_airnow_observation(
+    location: str,
+    date: Optional[str] = None,
+    pollutant: Optional[str] = None,
+    distance_miles: int = 25,
+    is_fallback: bool = False,
+) -> Dict[str, Any]:
+    """Retrieve current or recent unverified ground sensor observations from EPA AirNow.
+
+    Use this tool ONLY for current air quality, today, yesterday, or dates within
+    the last 90 days where EPA AQS certification lag prevents data availability.
+    For dates older than 90 days, verified EPA AQS data is available — query EPA AQS
+    tools first, and only call this with is_fallback=True if EPA AQS returns no_data.
+
+    Parameters
+    ----------
+    location : str
+        City, state, or address (e.g., 'Newark, NJ', 'Los Angeles, CA') to geocode.
+    date : Optional[str]
+        Target date in YYYY-MM-DD format. If omitted or 'today', queries current observations.
+    pollutant : Optional[str]
+        Specific pollutant to retrieve: 'O3'/'Ozone', 'PM2.5'/'PM25', 'NO2', 'CO', 'SO2'.
+        If specified, only observations for this pollutant will be retrieved and returned.
+    distance_miles : int
+        Search radius in miles around the geocoded coordinates for city/point queries (default: 25).
+    is_fallback : bool
+        Set to True if calling as a fallback after an EPA AQS query returned no_data.
+    """
+    window = _resolve_airnow_time_window(date, "get_airnow_observation", is_fallback)
+    if isinstance(window, dict):
+        return window
+    start_str, end_str, ttl = window
+
+    geo_service = get_geocoding_service()
+    geo = await geo_service.ageocode(location)
+    if not geo:
+        return {"Header": [{"status": "error", "message": f"Could not geocode location: '{location}'"}], "Body": []}
+
+    lat, lon = geo["latitude"], geo["longitude"]
+    bbox, max_dist = _resolve_airnow_bbox(geo, distance_miles, min_delta=0.08)
+
+    targets = _parse_target_pollutants(pollutant)
+    params_str = ",".join(sorted(targets)) if targets else "O3,PM25,NO2"
+
+    query_params = {
+        "startDate": start_str,
+        "endDate": end_str,
+        "parameters": params_str,
+        "BBOX": bbox,
+        "dataType": "B",
+        "verbose": 1,
+    }
+
+    data = await _fetch_airnow("data/", query_params, ttl=ttl)
+    if isinstance(data, dict) and "error" in data:
+        return {"Header": [{"status": "upstream_error", "message": data["error"]}], "Body": []}
+    if not isinstance(data, list) or not data:
+        return {
+            "Header": [{"status": "no_data", "location": location, "latitude": lat, "longitude": lon, "rows": 0}],
+            "Body": [],
+        }
+
+    body = _aggregate_airnow_rows(data, lat, lon, max_dist, targets, default_site_name=location)
 
     pollutant_title_part = f" ({', '.join(sorted(targets))})" if targets else ""
     title = f"AirNow Observations - {location}{pollutant_title_part}"
@@ -437,60 +471,26 @@ async def get_airnow_area_data(
     date : Optional[str]
         Date in YYYY-MM-DD format (defaults to current day).
     parameters : Optional[str]
-        Comma-separated pollutant codes: 'O3,PM25,NO2,CO,SO2' (defaults to 'O3,PM25').
+        Comma-separated pollutant codes: 'O3,PM25,NO2,CO,SO2' (defaults to 'O3,PM25,NO2').
     distance_miles : int
-        Radius in miles to compute the search bounding box (default: 30).
+        Radius in miles for city/point queries when the geocoder has no regional bbox (default: 30).
     is_fallback : bool
         Set to True if calling as a fallback after an EPA AQS query returned no_data.
     """
+    window = _resolve_airnow_time_window(date, "get_airnow_area_data", is_fallback)
+    if isinstance(window, dict):
+        return window
+    start_str, end_str, ttl = window
+
     geo_service = get_geocoding_service()
     geo = await geo_service.ageocode(location)
     if not geo:
         return {"Header": [{"status": "error", "message": f"Could not geocode location: '{location}'"}], "Body": []}
 
     lat, lon = geo["latitude"], geo["longitude"]
-    radius = min(max(5, distance_miles), 50)
-    lat_delta = max(0.1, radius / 69.0)
-    lon_delta = max(0.1, radius / max(1.0, (69.0 * math.cos(math.radians(lat)))))
-    min_lat, max_lat = round(lat - lat_delta, 4), round(lat + lat_delta, 4)
-    min_lon, max_lon = round(lon - lon_delta, 4), round(lon + lon_delta, 4)
-    bbox = f"{min_lon},{min_lat},{max_lon},{max_lat}"
+    bbox, max_dist = _resolve_airnow_bbox(geo, distance_miles, min_delta=0.1)
 
-    now_utc = datetime.now(timezone.utc)
-    if date and date.strip().lower() not in {"today", "current", "now"}:
-        try:
-            target_dt = datetime.fromisoformat(date.strip().split("T")[0])
-            days_ago = (now_utc.date() - target_dt.date()).days
-            if days_ago > 90 and not is_fallback:
-                return {
-                    "Header": [{
-                        "status": "use_epa_aqs",
-                        "message": (
-                            f"Requested date '{date.strip()}' is {days_ago} days ago (>90 days). "
-                            "Verified, certified EPA AQS data is available. "
-                            "You must query EPA AQS tools (find_closest_monitor, then get_daily_summary) first. "
-                            "Only call get_airnow_area_data(..., is_fallback=True) if EPA AQS returns no_data."
-                        ),
-                    }],
-                    "Body": [],
-                }
-            start_str = target_dt.strftime("%Y-%m-%dT00")
-            end_str = target_dt.strftime("%Y-%m-%dT23")
-        except ValueError:
-            start_str = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H")
-            end_str = now_utc.strftime("%Y-%m-%dT%H")
-    else:
-        start_str = (now_utc - timedelta(hours=3)).strftime("%Y-%m-%dT%H")
-        end_str = now_utc.strftime("%Y-%m-%dT%H")
-
-    target_params: set[str] = set()
-    if parameters:
-        for p in parameters.split(","):
-            p_clean = p.strip()
-            if p_clean:
-                norm = _normalize_airnow_param(p_clean)
-                target_params.add(norm if norm else p_clean.upper())
-
+    target_params = _parse_target_pollutants(parameters)
     params_str = ",".join(sorted(target_params)) if target_params else "O3,PM25,NO2"
     query_params = {
         "startDate": start_str,
@@ -501,7 +501,7 @@ async def get_airnow_area_data(
         "verbose": 1,
     }
 
-    data = await _fetch_airnow("data/", query_params, ttl=CACHE_TTL_HISTORICAL)
+    data = await _fetch_airnow("data/", query_params, ttl=ttl)
     if isinstance(data, dict) and "error" in data:
         return {"Header": [{"status": "upstream_error", "message": data["error"]}], "Body": []}
     if not isinstance(data, list) or not data:
@@ -510,70 +510,7 @@ async def get_airnow_area_data(
             "Body": [],
         }
 
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
-    for r in data:
-        site_lat = r.get("Latitude", lat)
-        site_lon = r.get("Longitude", lon)
-        try:
-            dist = _haversine_miles(lat, lon, float(site_lat), float(site_lon))
-        except (TypeError, ValueError):
-            dist = 0.0
-
-        if dist > radius:
-            continue
-
-        param = r.get("Parameter") or r.get("ParameterName") or "AQI"
-        norm_p = _normalize_airnow_param(param) or param
-        if target_params and norm_p not in target_params:
-            continue
-        site_code = _format_aqs_id(r.get("FullAQSCode") or r.get("IntlAQSCode"))
-        site_name = r.get("SiteName") or r.get("ReportingArea") or r.get("AgencyName") or "Monitor"
-        unit = r.get("Unit") or "PPB"
-        key = (site_code, param)
-
-        val = _clean_val(r.get("Value"))
-        aqi_val = _clean_val(r.get("AQI"))
-
-        if key not in grouped:
-            grouped[key] = {
-                "site_id": site_code,
-                "local_site_name": site_name,
-                "displayName": f"{site_name} ({param})",
-                "latitude": site_lat,
-                "longitude": site_lon,
-                "parameter": param,
-                "pollutant_standard": f"AirNow {param} ({unit})",
-                "units": unit,
-                "category": str(r.get("Category", "")),
-                "date": r.get("UTC", ""),
-                "verified": False,
-                "distance_miles": round(dist, 1),
-                "values": [val] if val is not None else [],
-                "aqis": [aqi_val] if aqi_val is not None else [],
-            }
-        else:
-            if val is not None:
-                grouped[key]["values"].append(val)
-            if aqi_val is not None:
-                grouped[key]["aqis"].append(aqi_val)
-
-    body: list[dict[str, Any]] = []
-    for g in grouped.values():
-        vals = g["values"]
-        aqis = g["aqis"]
-        mean_v = round(sum(vals) / len(vals), 2) if vals else None
-        max_v = max(vals) if vals else None
-        aqi_v = max(aqis) if aqis else None
-        primary_v = mean_v if mean_v is not None else (max_v if max_v is not None else aqi_v)
-
-        entry = {k: v for k, v in g.items() if k not in ("values", "aqis")}
-        entry["mean"] = primary_v
-        entry["max"] = max_v
-        entry["primaryVal"] = primary_v
-        entry["aqi"] = aqi_v
-        body.append(entry)
-
-    body.sort(key=lambda x: x.get("distance_miles", 0.0))
+    body = _aggregate_airnow_rows(data, lat, lon, max_dist, target_params, default_site_name="Monitor")
 
     pollutant_title_part = f" ({','.join(sorted(target_params))})" if target_params else ""
     title = f"AirNow Regional Stations - {location}{pollutant_title_part}"

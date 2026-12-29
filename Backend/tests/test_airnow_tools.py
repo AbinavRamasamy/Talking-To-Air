@@ -303,12 +303,9 @@ async def test_airnow_date_older_than_90_days_routes_to_epa_aqs(mock_geocoding, 
 
 
 @pytest.mark.asyncio
-async def test_airnow_equidistant_three_stations_retained(mock_geocoding, mock_settings):
-    # Geocoded location is at (40.7128, -74.006)
-    # Station 1: ~8.3 mi away
-    # Station 2: ~8.8 mi away
-    # Station 3: ~9.2 mi away
-    # Station 4: ~14.5 mi away
+async def test_airnow_all_stations_within_radius_retained(mock_geocoding, mock_settings):
+    # Geocoded location is at (40.7357, -74.1724)
+    # All four stations lie well within 20 miles and should all be retained without arbitrary caps.
     mock_data = [
         {"Latitude": 40.60, "Longitude": -74.05, "Parameter": "O3", "Value": 30.0, "SiteName": "Station A", "FullAQSCode": "340010001"},
         {"Latitude": 40.60, "Longitude": -74.07, "Parameter": "O3", "Value": 32.0, "SiteName": "Station B", "FullAQSCode": "340010002"},
@@ -319,16 +316,46 @@ async def test_airnow_equidistant_three_stations_retained(mock_geocoding, mock_s
     with patch("tta_backend.tools.ground_sensor_tools.airnow_tools._fetch_airnow", new_callable=AsyncMock) as mock_fetch, \
          patch("tta_backend.tools.ground_sensor_tools.airnow_tools.artifact_store.put_table") as mock_put_table:
         mock_fetch.return_value = mock_data
-        fake_ref = MagicMock(id="tbl_equidistant")
-        fake_ref.model_dump.return_value = {"id": "tbl_equidistant", "type": "table"}
+        fake_ref = MagicMock(id="tbl_all_stations")
+        fake_ref.model_dump.return_value = {"id": "tbl_all_stations", "type": "table"}
         mock_put_table.return_value = fake_ref
 
         res = await get_airnow_observation.ainvoke({"location": "New York, NY", "distance_miles": 20})
-        retained_ids = [r["site_id"] for r in res["Body"]]
-        # Exactly the 3 equidistant stations should be retained, excluding distant Station D
-        assert "34-001-0001" in retained_ids
-        assert "34-001-0002" in retained_ids
-        assert "34-001-0003" in retained_ids
-        assert "34-001-0004" not in retained_ids
+        retained_ids = {r["site_id"] for r in res["Body"]}
+        assert retained_ids == {"34-001-0001", "34-001-0002", "34-001-0003", "34-001-0004"}
+
+
+@pytest.mark.asyncio
+async def test_airnow_region_bbox_returns_all_state_stations(mock_settings):
+    # State-level geocode for NJ: centroid near Colliers Mills (40.07, -74.41),
+    # with Nominatim [south, north, west, east] bbox covering the whole state.
+    nj_geo = {
+        "latitude": 40.07,
+        "longitude": -74.41,
+        "bbox": [38.928, 41.357, -75.56, -73.885],
+    }
+    mock_data = [
+        {"Latitude": 40.06, "Longitude": -74.44, "Parameter": "O3", "Value": 38.0, "SiteName": "Colliers Mills", "FullAQSCode": "340290006"},
+        {"Latitude": 40.72, "Longitude": -74.19, "Parameter": "O3", "Value": 34.0, "SiteName": "Newark Firehouse", "FullAQSCode": "340130003"},
+        {"Latitude": 39.93, "Longitude": -75.10, "Parameter": "O3", "Value": 36.0, "SiteName": "Camden Spruce St", "FullAQSCode": "340070002"},
+    ]
+
+    with patch("tta_backend.tools.ground_sensor_tools.airnow_tools.get_geocoding_service") as mock_get_geo, \
+         patch("tta_backend.tools.ground_sensor_tools.airnow_tools._fetch_airnow", new_callable=AsyncMock) as mock_fetch, \
+         patch("tta_backend.tools.ground_sensor_tools.airnow_tools.artifact_store.put_table") as mock_put_table:
+        service = MagicMock()
+        service.ageocode = AsyncMock(return_value=nj_geo)
+        mock_get_geo.return_value = service
+        mock_fetch.return_value = mock_data
+        fake_ref = MagicMock(id="tbl_nj_all")
+        fake_ref.model_dump.return_value = {"id": "tbl_nj_all", "type": "table"}
+        mock_put_table.return_value = fake_ref
+
+        res = await get_airnow_observation.ainvoke({"location": "NJ"})
+        retained_ids = {r["site_id"] for r in res["Body"]}
+        assert retained_ids == {"34-029-0006", "34-013-0003", "34-007-0002"}
+
+        fetch_args, _ = mock_fetch.call_args
+        assert fetch_args[1]["BBOX"] == "-75.56,38.928,-73.885,41.357"
 
 

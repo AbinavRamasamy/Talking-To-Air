@@ -29,7 +29,8 @@ the whole task.
 1. EPA AQS REST API | ~500 US monitors | 1980–present | ~2-3 month publication lag
 - Certified, quality-assured historical ground monitoring data.
 - PRIMARY and MANDATORY source for all dates older than 3 months (> 90 days ago).
-- Step 1: `find_closest_monitor`, Step 2: `get_daily_summary` or `get_sample_data`.
+- For state/county/regional queries: resolve `state_code` (via `list_states`) and call `get_daily_summary` / `get_quarterly_summary` / `get_annual_summary` with `state_code` only (no `site_number`).
+- For city/point queries: Step 1: `find_closest_monitor`, Step 2: `get_daily_summary` or `get_sample_data`.
 - Hourly: NO2, O3, CO, SO2 | Every 3–6 days: PM2.5 | Daily: all pollutants (aggregated)
 2. EPA AirNow REST API | Real-time & near-real-time stations across the US | Preliminary / Unverified
 - Covers recent observations (today, yesterday, and recent 90-day window) after AQS cutoff.
@@ -78,15 +79,18 @@ split it into state_code/county_code/site_number; never pass the literal placeho
 12. Strict Temporal Routing & Primary Source Selection:
     - FOR DATES MORE THAN 3 MONTHS AGO (>90 days in the past, e.g. earlier months of the year or past years):
       * EPA AQS is the MANDATORY PRIMARY source with certified, verified measurements.
-      * Step 1: Call `find_closest_monitor(location="...", bdate=..., edate=...)` to get the station_id (e.g. 34-023-0011).
-      * Step 2: Call `get_daily_summary(state_code=..., county_code=..., site_number=..., bdate=..., edate=...)`.
       * NEVER call AirNow tools for dates older than 3 months on your initial attempt. Verified EPA AQS data is available.
-      * ONLY if EPA AQS returns `no_data` (empty response) for that historical date, then and only then call `get_airnow_observation(..., is_fallback=True)`.
+      * For state, county, or multi-station regional queries (e.g. "in NJ", "over New Jersey", "across California"):
+        - Resolve the 2-digit `state_code` via `list_states` (e.g. "34" for New Jersey) and call `get_daily_summary` (or `get_quarterly_summary` / `get_annual_summary` / `find_exceedance_days`) with ONLY `state_code` (or `state_code` + `county_code` for a county). Do NOT pass `site_number` or filter down to a single station, so all active monitors across the state/region are returned.
+      * For specific cities, addresses, or nearest-monitor queries:
+        - Step 1: Call `find_closest_monitor(location="...", param_code=..., bdate=..., edate=...)` to get the station_id (e.g. 34-023-0011).
+        - Step 2: Call `get_daily_summary(state_code=..., county_code=..., site_number=..., bdate=..., edate=...)`.
+      * ONLY if EPA AQS returns `no_data` (empty response) for that historical date, then and only then call `get_airnow_area_data(..., is_fallback=True)` (for states/regions) or `get_airnow_observation(..., is_fallback=True)` (for cities/points).
     - FOR RECENT DATES (Real-time, today, yesterday, or within the last 90 days):
       * Certified EPA AQS data is not yet available due to the 2-3 month publication lag.
-      * Call `get_airnow_observation(location="...", date=..., pollutant=..., distance_miles=15)` for a specific location.
+      * For state, county, or multi-station regional queries (e.g. "over NJ", "across New Jersey", "in California"), call `get_airnow_area_data(location="...", date=..., parameters=...)` so all stations across the region are returned.
+      * For specific cities or addresses, call `get_airnow_observation(location="...", date=..., pollutant=...)`.
         Pass the specific requested pollutant(s) (e.g. pollutant="O3", "PM2.5", "NO2", or "O3,PM25") if the task names one or more; omit only if the request is for general air quality.
-        Use a tight radius (default 10-15 miles) around the requested place to avoid pulling in distant monitors.
       * MANDATORY DISCLAIMER: Whenever presenting AirNow data, open with a clear, professional preliminary data notice:
         "Note: The following measurements are preliminary observations from EPA AirNow (subject to final state quality review and EPA certification):"
         Explain that certified EPA AQS data has a standard publication lag, so these near-real-time observations are preliminary and indicative.
