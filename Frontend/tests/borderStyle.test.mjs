@@ -21,12 +21,12 @@ test('a border is a dark line on a light halo, so it reads across the whole colo
 })
 
 test('the single map and the thumbnails both draw the halo under the line', () => {
-  const map = src('MapLibreHeatmapPanel.jsx')
+  const map = src('output/MapLibreHeatmapPanel.jsx')
   const halo = map.indexOf("'line-color': BORDER_LINE.haloColor, 'line-width': BORDER_LINE.haloWidth")
   const line = map.indexOf("'line-color': BORDER_LINE.color, 'line-width': BORDER_LINE.width")
   assert.ok(halo !== -1 && line !== -1 && halo < line, 'map: halo layer added before the line layer')
 
-  const thumbs = src('HeatmapMultiPanel.jsx')
+  const thumbs = src('output/HeatmapMultiPanel.jsx')
   const svgHalo = thumbs.indexOf('stroke={BORDER_LINE.haloColor} strokeWidth={BORDER_LINE.haloWidth}')
   const svgLine = thumbs.indexOf('stroke={BORDER_LINE.color} strokeWidth={BORDER_LINE.width}')
   assert.ok(svgHalo !== -1 && svgLine !== -1 && svgHalo < svgLine, 'thumbnail: halo path painted before the line')
@@ -45,7 +45,7 @@ test('a redrawn overlay goes under the borders, not on top of them', () => {
 test('every overlay layer the single map adds is placed with it', () => {
   // Each `id: 'overlay'` layer spec, up to the next statement that adds or
   // removes anything, must close with the beforeId.
-  const map = src('MapLibreHeatmapPanel.jsx')
+  const map = src('output/MapLibreHeatmapPanel.jsx')
   const starts = [...map.matchAll(/id: 'overlay',/g)].map(m => m.index)
   assert.equal(starts.length, 2, 'native and canvas overlays')
   for (const start of starts) {

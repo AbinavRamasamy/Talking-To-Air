@@ -89,3 +89,47 @@ export function reachableArtifacts(msg) {
 
   return merged
 }
+
+/**
+ * Collect deduplicated artifacts across all messages in a conversation,
+ * attaching any matching emitted chart object by id and synthesizing entries
+ * for standalone charts not referenced by an artifact record.
+ */
+export function collectConversationArtifacts(messages) {
+  const seenArtifactIds = new Set()
+  const dedupedArtifacts = []
+
+  const chartsById = new Map()
+  for (const msg of messages || []) {
+    for (const chart of msg.charts || []) {
+      const id = chart.id || chart.chart_id
+      if (id) chartsById.set(id, chart)
+    }
+  }
+
+  for (const msg of messages || []) {
+    for (const artifact of msg.artifacts || []) {
+      const key = artifact.id || JSON.stringify(artifact)
+      if (seenArtifactIds.has(key)) continue
+      seenArtifactIds.add(key)
+      const matchingChart = artifact.id ? chartsById.get(artifact.id) : null
+      dedupedArtifacts.push({
+        ...artifact,
+        chart: matchingChart || null,
+      })
+    }
+    for (const chart of msg.charts || []) {
+      const key = chart.id || chart.chart_id
+      if (key && !seenArtifactIds.has(key)) {
+        seenArtifactIds.add(key)
+        dedupedArtifacts.push({
+          id: key,
+          type: chart.type === 'heatmap' ? 'map' : chart.type,
+          title: chart.title || chart.variable || 'Output',
+          chart,
+        })
+      }
+    }
+  }
+  return dedupedArtifacts
+}

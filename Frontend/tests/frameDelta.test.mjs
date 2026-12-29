@@ -253,7 +253,7 @@ test('MapScrubber actually hands the anchor its argument', () => {
   // JS constants out of their files: a seam no test can reach is a seam that
   // gets one this way or not at all.
   const source = readFileSync(
-    new URL('../src/components/MapScrubber.jsx', import.meta.url), 'utf-8',
+    new URL('../src/components/output/MapScrubber.jsx', import.meta.url), 'utf-8',
   )
 
   assert.match(

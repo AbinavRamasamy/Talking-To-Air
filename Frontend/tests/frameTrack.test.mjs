@@ -289,7 +289,7 @@ test('the legend does not restate the reason a stop is empty', () => {
 // forgot. Same idiom as SharedDeltaThresholdTests and
 // FinishedRowStatusContractTests: read the source, assert the seam.
 const SCRUBBER = readFileSync(
-  new URL('../src/components/MapScrubber.jsx', import.meta.url), 'utf-8',
+  new URL('../src/components/output/MapScrubber.jsx', import.meta.url), 'utf-8',
 )
 
 test('MapScrubber hands both track utils the axis, not nothing', () => {

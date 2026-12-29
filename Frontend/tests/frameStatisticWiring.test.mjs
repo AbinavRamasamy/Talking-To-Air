@@ -8,8 +8,8 @@ import test from 'node:test'
 // these is a link a util test cannot see, because a util test hands itself the
 // argument the component forgot: Phase 8's falsified sentence was true in
 // `frameDelta.js` and false on screen for two phases for exactly that reason.
-const PANEL = readFileSync(new URL('../src/components/OutputPanel.jsx', import.meta.url), 'utf-8')
-const SCRUBBER = readFileSync(new URL('../src/components/MapScrubber.jsx', import.meta.url), 'utf-8')
+const PANEL = readFileSync(new URL('../src/components/output/OutputPanel.jsx', import.meta.url), 'utf-8')
+const SCRUBBER = readFileSync(new URL('../src/components/output/MapScrubber.jsx', import.meta.url), 'utf-8')
 
 test('everything that speaks keys off the RENDERED statistic, never the selected one', () => {
   // The whole of design tension 3 in one assertion. `selected` is what the

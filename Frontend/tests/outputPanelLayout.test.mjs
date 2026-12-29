@@ -13,10 +13,10 @@ import { PANEL_MIN_WIDTH, PANEL_PADDING_X, SCRUB_TRACK_MIN_WIDTH } from '../src/
 // measured 0 px too. Phase 9 recorded it as a slider defect because the slider
 // was where it showed up.
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf-8')
-const OUTPUT_PANEL = read('../src/components/OutputPanel.jsx')
+const OUTPUT_PANEL = read('../src/components/output/OutputPanel.jsx')
 const APP = read('../src/App.jsx')
-const SIDEBAR = read('../src/components/SessionSidebar.jsx')
-const RIGHT_PANEL = read('../src/components/RightPanel.jsx')
+const SIDEBAR = read('../src/components/sidebar/SessionSidebar.jsx')
+const RIGHT_PANEL = read('../src/components/rightPanel/RightPanel.jsx')
 
 test('no output-panel root can be squeezed to nothing', () => {
   // `minWidth: 0` on a `flex: 1` child is what defeats the automatic minimum
@@ -63,7 +63,7 @@ test('the floor clears the scrubber it has to contain', () => {
 test('the scrubber takes its floor from the shared constant, not a literal', () => {
   // Two independently-written widths is how the inner one quietly stops fitting
   // inside the outer one.
-  const scrubber = read('../src/components/MapScrubber.jsx')
+  const scrubber = read('../src/components/output/MapScrubber.jsx')
 
   assert.match(scrubber, /SCRUB_TRACK_MIN_WIDTH/,
     'MapScrubber hardcodes its min-width instead of sharing one with the panel '

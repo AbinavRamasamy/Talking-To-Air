@@ -126,7 +126,9 @@ test('the sign-in form takes an email, and offers no way to register', () => {
   // Decision 8: signup is invite-only and disabled in Supabase, so a register
   // tab could only ever produce a rejection. Username goes with it -- it was
   // read by the login form and a JWT claim, and displayed nowhere.
-  assert.match(APP, /type="email"/)
+  const authScreens = sourceOf('components/auth/AuthScreens.jsx')
+  assert.match(authScreens, /type="email"/)
+  assert.doesNotMatch(authScreens, /setUsername|allowRegister/)
   assert.doesNotMatch(APP, /setUsername|allowRegister/)
 })
 
@@ -144,7 +146,7 @@ test('no token travels through props, and one module builds the header', () => {
   // await, so every other caller goes through apiFetch.
   assert.deepEqual(
     offenders(/Authorization: `Bearer/).sort(),
-    ['components/MapLibreHeatmapPanel.jsx', 'utils/apiFetch.js'],
+    ['components/output/MapLibreHeatmapPanel.jsx', 'utils/apiFetch.js'],
     'building a bearer header anywhere else means a call site that bypassed apiFetch',
   )
 })
