@@ -1,9 +1,9 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { createSseParser } from '../utils/sseParser'
-import { applyWorkflowEvent, INITIAL_WORKFLOW_STATE } from '../utils/workflowStage'
+import { INITIAL_WORKFLOW_STATE } from '../utils/workflowStage'
 import { extractSuggestedFollowups } from '../utils/followups'
 import { extractVariableChoice } from '../utils/variableChoice'
-import { classifyHistoryFetchFailure, historyStateReducer } from '../utils/historyLoad'
+import { historyStateReducer } from '../utils/historyLoad'
 import { apiFetch } from '../utils/apiFetch.js'
 import {
   classifyChatPost,
@@ -19,10 +19,25 @@ import {
   turnRecordThreadIds,
   writeTurnRecord,
 } from '../utils/chatTurnProtocol.js'
+import {
+  applyStreamContentFrame,
+  connectionLostPatch,
+  createAssistantPlaceholder,
+  fetchHistoryAction,
+  getSessionId,
+  newIdempotencyKey,
+  pollPendingThreads,
+  pumpSseBody,
+  removeStagedTurnMessages,
+  requestSessions,
+  streamErrorPatch,
+} from '../utils/chatStreamHelpers.js'
 import { appendSessions, isTurnFrame, mergeSessions, sessionsWithThread } from '../utils/sessionList.js'
+import { useAssistantStreamBuffer } from './useAssistantStreamBuffer.js'
 import { API_BASE } from '../config.js'
 
-const ACTIVE_THREAD_STORAGE_KEY = 'tta.activeThreadId'
+// Shared with App.jsx (cleared on logout / fresh sign-in; kept across re-auth).
+export const ACTIVE_THREAD_STORAGE_KEY = 'tta.activeThreadId'
 
 // One turn per thread. The server answers a second send with a 409, so
 // there is nothing to gain by sending it — and aborting the running turn to
@@ -33,25 +48,11 @@ const ALREADY_RUNNING_MESSAGE = 'This conversation already has a turn running. W
 const UNAVAILABLE_MESSAGE = 'Chat is temporarily unavailable. Try again in a moment.'
 // How often a reader's resume point is written down while a turn streams.
 const CURSOR_PERSIST_MS = 1000
-const CONNECTION_LOST_MESSAGE = 'Connection lost before the response finished. The backend may still be working — reload this session to see any results.'
 // How often a thread the user is not looking at is checked for whether its
 // turn is still going. Only threads the sidebar is badging are polled at
 // all, so this trades a little latency on the badge turning green for not
 // opening a request per second per background thread.
 const BACKGROUND_STATUS_POLL_MS = 3000
-
-function newIdempotencyKey() {
-  // The 202 handshake makes the retry window real, so a resent POST has
-  // to be answerable with the turn it already bought.
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID()
-  return `send-${Date.now()}-${Math.random().toString(36).slice(2)}`
-}
-
-async function requestSessions() {
-  const res = await apiFetch(`${API_BASE}/sessions`)
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
-}
 
 export function useChat(onJobProgress) {
   const [messages, setMessages] = useState([])
@@ -82,9 +83,7 @@ export function useChat(onJobProgress) {
   const abortControllerRef = useRef(null)
   const activeRequestIdRef = useRef(0)
   const activeStreamIdRef = useRef(null)
-  const frameRef = useRef(null)
   const loadingRef = useRef(false)
-  const pendingAssistantUpdatesRef = useRef([])
   const threadIdRef = useRef(null)
   const turnStatusRef = useRef({})
   const sessionsRef = useRef([])
@@ -95,6 +94,13 @@ export function useChat(onJobProgress) {
   // attachToThread -> consumeStream — so depending on it directly would make
   // an unstable `onJobProgress` re-run the session fetch on every render.
   const onJobProgressRef = useRef(onJobProgress)
+
+  const {
+    queueAssistantUpdate,
+    cancelScheduledFlush,
+    clearPendingUpdates,
+    markCancelledLocally,
+  } = useAssistantStreamBuffer(setMessages)
 
   useEffect(() => {
     onJobProgressRef.current = onJobProgress
@@ -128,10 +134,6 @@ export function useChat(onJobProgress) {
     return activeRequestIdRef.current === requestId
   }, [])
 
-  const getSessionId = useCallback((session) => (
-    typeof session === 'string' ? session : session?.id
-  ), [])
-
   // A thread joins the sidebar — and returns to the top of it — when its
   // turn starts narrating, which is what the server both lists and orders
   // by. So the row appears while the answer is being produced rather than
@@ -157,44 +159,6 @@ export function useChat(onJobProgress) {
     })
   }, [])
 
-  const flushAssistantUpdates = useCallback(() => {
-    frameRef.current = null
-
-    const updates = pendingAssistantUpdatesRef.current
-    pendingAssistantUpdatesRef.current = []
-    if (!updates.length) return
-
-    setMessages(prev => {
-      let next = prev
-
-      updates.forEach(({ streamId, updater }) => {
-        const idx = next.findIndex(msg => msg.streamId === streamId)
-        if (idx === -1 || next[idx].role !== 'assistant') return
-
-        if (next === prev) next = [...prev]
-        next[idx] = { ...next[idx], ...updater(next[idx]) }
-      })
-
-      return next
-    })
-  }, [])
-
-  const queueAssistantUpdate = useCallback((streamId, updater) => {
-    pendingAssistantUpdatesRef.current.push({ streamId, updater })
-    if (frameRef.current !== null) return
-
-    // setTimeout, not requestAnimationFrame: rAF is paused by the browser
-    // when the tab is backgrounded, which would freeze streamed replies at
-    // isLoading: true until the user switches back.
-    frameRef.current = window.setTimeout(flushAssistantUpdates, 16)
-  }, [flushAssistantUpdates])
-
-  const cancelScheduledFlush = useCallback(() => {
-    if (frameRef.current === null) return
-    window.clearTimeout(frameRef.current)
-    frameRef.current = null
-  }, [])
-
   // Close this client's reader, and nothing else.
   //
   // What switching sessions, unmounting and logging out want. The turn does
@@ -209,28 +173,6 @@ export function useChat(onJobProgress) {
     activeStreamIdRef.current = null
     loadingRef.current = false
     setLoading(false)
-  }, [])
-
-  // The local ending, for a turn the server will not be ending for us.
-  const markCancelledLocally = useCallback((streamId) => {
-    if (streamId === null) return
-    pendingAssistantUpdatesRef.current = pendingAssistantUpdatesRef.current
-      .filter(update => update.streamId !== streamId)
-
-    setMessages(prev => prev.map(msg => (
-      // Still loading, or there is nothing to cancel. Stop pressed a moment
-      // before the answer landed would otherwise stamp "cancelled" on a
-      // reply that arrived in full.
-      msg.streamId === streamId && msg.role === 'assistant' && msg.isLoading
-        ? {
-            ...msg,
-            content: msg.content || 'Request cancelled.',
-            isLoading: false,
-            isCancelled: true,
-            statusMessage: '',
-          }
-        : msg
-    )))
   }, [])
 
   // Stop the *turn*, not just this reader.
@@ -271,28 +213,9 @@ export function useChat(onJobProgress) {
   // must not read as "your conversation was deleted." Only a genuine 404
   // (the session doesn't exist) clears the view.
   const loadHistory = useCallback(async (id) => {
-    let action
-    try {
-      const res = await apiFetch(`${API_BASE}/session/${id}/history`)
-      if (!res.ok) {
-        action = classifyHistoryFetchFailure(res.status) === 'not-found'
-          ? { type: 'not-found' }
-          : { type: 'failed' }
-      } else {
-        const data = await res.json()
-        const hydrated = (data.messages || []).map(m => ({
-          ...m,
-          artifacts: m.artifacts || [],
-        }))
-        action = { type: 'loaded', messages: hydrated }
-      }
-    } catch {
-      action = { type: 'failed' }
-    }
-
+    const action = await fetchHistoryAction(API_BASE, id)
     setMessages(prev => historyStateReducer({ messages: prev, historyError: null }, action).messages)
     setHistoryError(historyStateReducer({ messages: [], historyError: null }, action).historyError)
-
     return action.type === 'loaded' ? 'loaded' : action.type
   }, [])
 
@@ -314,8 +237,6 @@ export function useChat(onJobProgress) {
 
     const { requestId, streamId } = ctx
     const state = { sawTerminal: false, reconcile: false, truncated: false }
-    const decoder = new TextDecoder()
-    const reader = res.body.getReader()
     // The follower emits a cursor after every page it delivers, which during
     // an answer is about ten a second. localStorage.setItem is synchronous,
     // and this is the streaming hot path. Being a second behind costs a
@@ -382,47 +303,14 @@ export function useChat(onJobProgress) {
         // not join onto what is on screen. Nothing to render now; the turn's
         // end swaps the bubble for history, which has all of it.
         state.truncated = true
-      } else if (event === 'tool_call') {
-        queueAssistantUpdate(streamId, msg => ({
-          toolCalls: [...(msg.toolCalls || []), { name: data.name, args: data.args }],
-        }))
-      } else if (event === 'status') {
-        queueAssistantUpdate(streamId, msg => ({
-          statusMessage: data.message || '',
-          workflowStage: applyWorkflowEvent(msg.workflowStage || INITIAL_WORKFLOW_STATE, 'status', data),
-        }))
-      } else if (event === 'chart') {
-        if (!data || typeof data !== 'object' || !data.type) {
-          console.warn('[useChat] Ignoring non-object chart event:', data)
-        } else {
-          queueAssistantUpdate(streamId, msg => ({
-            charts: [...(msg.charts || []), data],
-          }))
-        }
-      } else if (event === 'artifact') {
-        if (!data || typeof data !== 'object' || !data.id || !data.type) {
-          console.warn('[useChat] Ignoring non-object artifact event:', data)
-        } else {
-          queueAssistantUpdate(streamId, msg => ({
-            artifacts: [...(msg.artifacts || []), data],
-          }))
-        }
-      } else if (event === 'job_progress') {
-        onJobProgressRef.current?.(data)
-        queueAssistantUpdate(streamId, msg => ({
-          workflowStage: applyWorkflowEvent(msg.workflowStage || INITIAL_WORKFLOW_STATE, 'job_progress', data),
-        }))
-      } else if (event === 'text') {
-        const chunk = typeof data === 'string' ? data : data.content
-        if (chunk) {
-          queueAssistantUpdate(streamId, msg => ({
-            content: `${msg.content || ''}${chunk}`,
-            // Narration stops cleanly the moment the
-            // answer starts streaming — progress never talks over
-            // results.
-            workflowStage: applyWorkflowEvent(msg.workflowStage || INITIAL_WORKFLOW_STATE, 'text', data),
-          }))
-        }
+      } else if (applyStreamContentFrame({
+        event,
+        data,
+        streamId,
+        queueAssistantUpdate,
+        onJobProgress: onJobProgressRef.current,
+      })) {
+        // Content frame queued into assistant bubble.
       } else if (event === 'done') {
         const newId = data.thread_id || ctx.threadId
         setThreadId(newId)
@@ -477,16 +365,7 @@ export function useChat(onJobProgress) {
       }
     })
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      parser.feed(decoder.decode(value, { stream: true }))
-    }
-
-    const finalChunk = decoder.decode()
-    if (finalChunk) parser.feed(finalChunk)
-    parser.end()
-
+    await pumpSseBody(res.body, parser)
     return state
   }, [isCurrentRequest, listThread, markTurnStatus, persistActiveThread, queueAssistantUpdate])
 
@@ -496,14 +375,7 @@ export function useChat(onJobProgress) {
     // detached, so it is very likely still running, and "Reload session"
     // rehydrates history and reattaches to it.
     setError('Connection lost before the response finished.')
-    queueAssistantUpdate(streamId, prevMsg => ({
-      content: prevMsg.content ? `${prevMsg.content}\n\n${CONNECTION_LOST_MESSAGE}` : CONNECTION_LOST_MESSAGE,
-      isError: true,
-      isConnectionLost: true,
-      isLoading: false,
-      statusMessage: '',
-      workflowStage: applyWorkflowEvent(prevMsg.workflowStage || INITIAL_WORKFLOW_STATE, 'error', {}),
-    }))
+    queueAssistantUpdate(streamId, connectionLostPatch)
   }, [queueAssistantUpdate])
 
   const beginLocalTurn = useCallback(() => {
@@ -517,21 +389,6 @@ export function useChat(onJobProgress) {
 
     return { requestId, streamId, controller }
   }, [])
-
-  const assistantPlaceholder = useCallback((streamId) => ({
-    role: 'assistant',
-    content: '',
-    toolCalls: [],
-    statusMessage: '',
-    workflowStage: INITIAL_WORKFLOW_STATE,
-    startedAt: Date.now(),
-    charts: [],
-    artifacts: [],
-    suggestedFollowups: [],
-    variableChoice: null,
-    isLoading: true,
-    streamId,
-  }), [])
 
   const releaseIfCurrent = useCallback((requestId) => {
     if (!isCurrentRequest(requestId)) return
@@ -592,7 +449,7 @@ export function useChat(onJobProgress) {
         // joining someone else's turn has no record and shows the answer
         // alone, which is the honest thing for it to show.
         ...(record?.userMessage ? [{ role: 'user', content: record.userMessage }] : []),
-        assistantPlaceholder(streamId),
+        createAssistantPlaceholder(streamId),
       ])
       setLoading(true)
       loadingRef.current = true
@@ -623,7 +480,7 @@ export function useChat(onJobProgress) {
       releaseIfCurrent(requestId)
     }
   }, [
-    assistantPlaceholder, beginLocalTurn, clearTurnStatus, consumeStream,
+    beginLocalTurn, clearTurnStatus, consumeStream,
     isCurrentRequest, loadHistory, markConnectionLost, markTurnStatus,
     releaseIfCurrent,
   ])
@@ -649,7 +506,7 @@ export function useChat(onJobProgress) {
   // (react-hooks/set-state-in-effect flags a direct setState anywhere in a
   // function an effect calls, even one after an await).
   const fetchSessions = useCallback(() => (
-    requestSessions()
+    requestSessions(API_BASE)
       .then(data => {
         setSessions(data.sessions || [])
         setSessionsCursor(data.next_cursor ?? null)
@@ -686,41 +543,22 @@ export function useChat(onJobProgress) {
       const known = new Set(sessionsRef.current.map(getSessionId))
       if (badged.some(id => !known.has(id))) {
         try {
-          const res = await apiFetch(`${API_BASE}/sessions`)
-          if (res.ok) {
-            const data = await res.json()
-            setSessions(prev => mergeSessions(prev, data.sessions || []))
-          }
+          const data = await requestSessions(API_BASE)
+          setSessions(prev => mergeSessions(prev, data.sessions || []))
         } catch {
           // Best-effort; the next tick tries again.
         }
       }
 
-      const pending = Object.entries(turnStatusRef.current)
+      const pendingIds = Object.entries(turnStatusRef.current)
         .filter(([id, status]) => status === 'running' && id !== active)
         .map(([id]) => id)
-      if (!pending.length) return
-      await Promise.all(pending.map(async (id) => {
-        try {
-          const res = await apiFetch(`${API_BASE}/chat/${encodeURIComponent(id)}/status`)
-          if (res.status === 404) {
-            // Nothing this replica remembers any more -- past the ten-minute
-            // window `last_turn` covers, most likely. Nothing to badge: an
-            // unknown ending is worth less than no badge at all.
-            clearTurnStatus(id)
-            return
-          }
-          if (!res.ok) return
-          const body = await res.json()
-          markTurnStatus(id, classifyTurnStatus(body.terminal))
-        } catch {
-          // Transient; the next tick tries again rather than guessing.
-        }
-      }))
+      if (!pendingIds.length) return
+      await pollPendingThreads({ pendingIds, apiBase: API_BASE, markTurnStatus, clearTurnStatus })
     }
     const interval = window.setInterval(tick, BACKGROUND_STATUS_POLL_MS)
     return () => window.clearInterval(interval)
-  }, [clearTurnStatus, getSessionId, markTurnStatus])
+  }, [clearTurnStatus, markTurnStatus])
 
   const sendMessage = useCallback(async (text) => {
     const message = text.trim()
@@ -742,7 +580,7 @@ export function useChat(onJobProgress) {
     setMessages(prev => [
       ...prev.map(m => (m.suggestedFollowups?.length ? { ...m, suggestedFollowups: [] } : m)),
       { role: 'user', content: text },
-      assistantPlaceholder(streamId),
+      createAssistantPlaceholder(streamId),
     ])
     setLoading(true)
     loadingRef.current = true
@@ -791,12 +629,7 @@ export function useChat(onJobProgress) {
         // already running. Joining it is what the user with two tabs
         // expects; the bubbles staged for a send that did not happen are
         // not, so they come back out.
-        setMessages(prev => {
-          const idx = prev.findIndex(msg => msg.streamId === streamId)
-          if (idx === -1) return prev
-          const from = idx > 0 && prev[idx - 1].role === 'user' ? idx - 1 : idx
-          return [...prev.slice(0, from), ...prev.slice(idx + 1)]
-        })
+        setMessages(prev => removeStagedTurnMessages(prev, streamId))
         setError(ALREADY_RUNNING_MESSAGE)
         releaseIfCurrent(requestId)
         // Started, not awaited. Joining lasts as long as the turn being
@@ -857,41 +690,30 @@ export function useChat(onJobProgress) {
       }
       const msg = err.message || 'Request failed'
       setError(msg)
-      queueAssistantUpdate(streamId, prevMsg => ({
-        content: `Error: ${msg}`,
-        isError: true,
-        isLoading: false,
-        statusMessage: '',
-        // The strip shows which stage failed, so the error
-        // answer has visible context instead of the progress trail just
-        // vanishing.
-        workflowStage: applyWorkflowEvent(prevMsg.workflowStage || INITIAL_WORKFLOW_STATE, 'error', {}),
-      }))
+      queueAssistantUpdate(streamId, prevMsg => streamErrorPatch(prevMsg, msg))
     } finally {
       releaseIfCurrent(requestId)
     }
   }, [
-    assistantPlaceholder, attachToThread, beginLocalTurn, consumeStream,
+    attachToThread, beginLocalTurn, consumeStream,
     isCurrentRequest, loadHistory, markConnectionLost, markTurnStatus,
     persistActiveThread, queueAssistantUpdate, releaseIfCurrent,
   ])
 
   const newSession = useCallback(() => {
     detach()
-    pendingAssistantUpdatesRef.current = []
-    cancelScheduledFlush()
+    clearPendingUpdates()
     setMessages([])
     setThreadId(null)
     threadIdRef.current = null
     persistActiveThread(null)
     setError(null)
     setHistoryError(null)
-  }, [cancelScheduledFlush, detach, persistActiveThread])
+  }, [clearPendingUpdates, detach, persistActiveThread])
 
   const switchSession = useCallback(async (id) => {
     detach()
-    pendingAssistantUpdatesRef.current = []
-    cancelScheduledFlush()
+    clearPendingUpdates()
     setError(null)
     setThreadId(id)
     threadIdRef.current = id
@@ -904,7 +726,7 @@ export function useChat(onJobProgress) {
       return
     }
     await attachToThread(id)
-  }, [attachToThread, cancelScheduledFlush, clearTurnStatus, detach, loadHistory, persistActiveThread])
+  }, [attachToThread, clearPendingUpdates, clearTurnStatus, detach, loadHistory, persistActiveThread])
 
   // The reload affordance on a connection-lost or interrupted message: reuses switchSession on the same thread so there's exactly one
   // history-hydration code path, and — since switchSession now reattaches —
@@ -924,7 +746,7 @@ export function useChat(onJobProgress) {
     } catch (err) {
       setError(err.message ? `Failed to delete session: ${err.message}` : 'Failed to delete session. Please try again.')
     }
-  }, [clearTurnStatus, getSessionId, newSession])
+  }, [clearTurnStatus, newSession])
 
   const loadMoreSessions = useCallback(async () => {
     if (!sessionsCursor || loadingMoreSessionsRef.current) return
